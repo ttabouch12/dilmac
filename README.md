@@ -1,5 +1,7 @@
 # Dilmaç
 
+[![Support me on Ko-fi](https://img.shields.io/badge/Support%20me-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white&style=for-the-badge)](https://ko-fi.com/ttabouch12)
+
 Free, real-time speech translation for Android (Turkish ↔ English first, more languages later):
 live captions with speaker labels, translated voice in your headphones, and phone-call
 translation through [SimBridge](https://github.com/ttabouch12/simbridge).
@@ -47,3 +49,10 @@ the CAM++ voice model into `app/src/main/assets/`), then `./gradlew assembleDebu
 - [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and the [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++ model – offline speaker recognition
 - [OkHttp](https://square.github.io/okhttp/) – WebSocket client
 - Inspired by [RTranslator](https://github.com/niedev/RTranslator)
+
+## ☕ Support
+
+This project is free and always will be. If it saved you time, or gave an old device a second life,
+you can buy me a coffee. It's completely optional: stars, bug reports and pull requests help just as much.
+
+<a href="https://ko-fi.com/ttabouch12"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi" height="36"></a>
