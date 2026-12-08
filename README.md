@@ -8,11 +8,17 @@ translation through [SimBridge](https://github.com/ttabouch12/simbridge).
 
 ## Features
 
-- Live captions while people talk (every half-finished sentence is translated, offline)
-- Any pair of languages your phone can recognise offline and ML Kit can translate
-- Tells people apart by voice (Person 1, 2, 3…), each with their own colour and, in your
-  headphones, their own voice
-- Your words spoken to them from the phone speaker
+- **Hears only people, only nearby:** Silero voice detection ignores noise, music and TV; a
+  loudness gate ignores far-away voices; a GTCRN noise filter cleans what's left
+- **Each person separately:** the pyannote speaker splitter cuts speech where the speaker changes,
+  CAM++ voice fingerprints tell Person 1, 2, 3… apart, and overlapping talk is flagged
+- **Which voice is mine:** by language with one other person, by a taught voice when several
+  people speak the same language
+- **Engines you choose, cloud or offline:** Groq Whisper large-v3-turbo / Gemini / the phone's own
+  recogniser for speech; Groq LLM / Gemini / ML Kit for translation (LLMs get the conversation as
+  context). Free keys; automatic offline fallback
+- **Saved transcripts** with share and delete, a live **log viewer**, a health check and an
+  **engine comparison** that runs one recording through every engine
 - Material You design with a themed icon
 
 ## Status (older notes)
@@ -46,7 +52,9 @@ the CAM++ voice model into `app/src/main/assets/`), then `./gradlew assembleDebu
 
 - [Gemini Live API](https://ai.google.dev/gemini-api/docs/live-api/live-translate) – live speech translation
 - [ML Kit Translation](https://developers.google.com/ml-kit/language/translation) – on-device translation
-- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and the [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++ model – offline speaker recognition
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx): Silero VAD, GTCRN noise filter, pyannote segmentation 3.0 and the [3D-Speaker](https://github.com/modelscope/3D-Speaker) CAM++ model, all offline
+- [Groq](https://console.groq.com) (Whisper large-v3-turbo, open LLMs) and [Gemini](https://aistudio.google.com) free tiers
+- Ideas from [Whisper-Streaming / SimulStreaming](https://github.com/ufal/SimulStreaming) and [RTranslator](https://github.com/niedev/RTranslator)
 - [OkHttp](https://square.github.io/okhttp/) – WebSocket client
 - Inspired by [RTranslator](https://github.com/niedev/RTranslator)
 
