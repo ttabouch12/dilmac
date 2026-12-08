@@ -35,7 +35,7 @@ data class AppSettings(
     val groqKey: String = "",
     val geminiKey: String = "",
     val groqWhisperModel: String = "whisper-large-v3-turbo",
-    val groqLlmModel: String = "llama-3.3-70b-versatile",
+    val groqLlmModel: String = "openai/gpt-oss-120b",
     val geminiModel: String = "gemini-flash-latest",
     val offlineFallback: Boolean = true,
     // Listening
@@ -81,6 +81,9 @@ data class AppSettings(
     }.toString()
 
     companion object {
+        /** Groq model IDs that were shut down; saved settings using them move to the default. */
+        private val RETIRED = setOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b")
+
         fun fromJson(json: String?): AppSettings {
             val d = AppSettings()
             if (json.isNullOrBlank()) return d
@@ -92,10 +95,10 @@ data class AppSettings(
                 me = lang("me", d.me), them = lang("them", d.them),
                 asr = runCatching { AsrChoice.valueOf(o.getString("asr")) }.getOrDefault(d.asr),
                 mt = runCatching { MtChoice.valueOf(o.getString("mt")) }.getOrDefault(d.mt),
-                groqKey = o.optString("groqKey"), geminiKey = o.optString("geminiKey"),
+                groqKey = o.optString("groqKey").trim(), geminiKey = o.optString("geminiKey").trim(),
                 groqWhisperModel = o.optString("groqWhisperModel").ifBlank { d.groqWhisperModel },
-                groqLlmModel = o.optString("groqLlmModel").ifBlank { d.groqLlmModel },
-                geminiModel = o.optString("geminiModel").ifBlank { d.geminiModel },
+                groqLlmModel = o.optString("groqLlmModel").trim().takeUnless { it.isBlank() || it in RETIRED } ?: d.groqLlmModel,
+                geminiModel = o.optString("geminiModel").trim().ifBlank { d.geminiModel },
                 offlineFallback = o.optBoolean("offlineFallback", d.offlineFallback),
                 noiseFilter = o.optBoolean("noiseFilter", d.noiseFilter),
                 farFilter = o.optBoolean("farFilter", d.farFilter),

@@ -95,8 +95,8 @@ class SettingsActivity : ComponentActivity() {
                         }
                         // Free cloud keys
                         item { Section("Free cloud keys") }
-                        item { TextField(s.value.groqKey, "Groq API key", "Free at console.groq.com, no card needed", secret = true) { change(s.value.copy(groqKey = it)) } }
-                        item { TextField(s.value.geminiKey, "Gemini API key", "Free at aistudio.google.com", secret = true) { change(s.value.copy(geminiKey = it)) } }
+                        item { TextField(s.value.groqKey, "Groq API key", "Free at console.groq.com, no card needed", secret = true) { change(s.value.copy(groqKey = it.trim())) } }
+                        item { TextField(s.value.geminiKey, "Gemini API key", "Free at aistudio.google.com", secret = true) { change(s.value.copy(geminiKey = it.trim())) } }
                         item { TextField(s.value.groqWhisperModel, "Groq speech model", null) { change(s.value.copy(groqWhisperModel = it)) } }
                         item { TextField(s.value.groqLlmModel, "Groq translation model", null) { change(s.value.copy(groqLlmModel = it)) } }
                         item { TextField(s.value.geminiModel, "Gemini model", null) { change(s.value.copy(geminiModel = it)) } }

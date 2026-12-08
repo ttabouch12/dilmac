@@ -38,4 +38,12 @@ class PipelineTest {
         assertEquals(s, back)
         assertTrue(AppSettings.fromJson("not json") == AppSettings())
     }
+
+    @Test
+    fun savedSettingsDropRetiredModelAndKeySpaces() {
+        val s = AppSettings.fromJson("""{"groqKey":" gsk_abc\n","geminiKey":"AIza ","groqLlmModel":"llama-3.3-70b-versatile"}""")
+        assertEquals("gsk_abc", s.groqKey)
+        assertEquals("AIza", s.geminiKey)
+        assertEquals("openai/gpt-oss-120b", s.groqLlmModel)
+    }
 }

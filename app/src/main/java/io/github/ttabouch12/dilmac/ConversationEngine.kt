@@ -86,7 +86,6 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
     private val recentlySpoken = ArrayDeque<Pair<Long, String>>()
     private var myVoice: FloatArray? = SettingsStore.myVoice(ctx)
     private var lastPerson = 1
-    private var warnedNoKey = false
 
     @Volatile private var running = false
     private var phone: Channel? = null
@@ -380,42 +379,58 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
 
     private fun transcribe(s: AppSettings, audio: FloatArray, hint: Lang): Heard? {
         val prompt = context.lastOrNull()?.substringAfter(": ")?.substringBefore(" → ").orEmpty()
-        try {
-            return engines.transcribe(s.asr, s, audio, hint, prompt)
-        } catch (e: Exception) {
-            noteFailure(s, s.asr.name, e)
-            if (!s.offlineFallback || s.asr == AsrChoice.PHONE) return null
+        // Chosen engine, then the other cloud engine if it has a key, then the phone.
+        val chain = listOf(s.asr) + AsrChoice.values().filter { it.cloud && it != s.asr && keyFor(it.name, s).isNotBlank() } +
+            listOfNotNull(AsrChoice.PHONE.takeIf { s.offlineFallback && s.asr != AsrChoice.PHONE })
+        for ((i, c) in chain.withIndex()) {
+            try {
+                val h = engines.transcribe(c, s, audio, hint, if (c == AsrChoice.PHONE) "" else prompt)
+                return if (i == 0) h else h.copy(engine = "${c.label.substringBefore(" ·")} (fallback)")
+            } catch (e: Exception) {
+                noteFailure(s, c.name, e)
+            }
         }
-        return runCatching { engines.transcribe(AsrChoice.PHONE, s, audio, hint, "").copy(engine = "Phone (fallback)") }
-            .onFailure { EventLog.log("asr", "offline fallback failed: ${it.message}") }.getOrNull()
+        return null
     }
 
     private fun translate(s: AppSettings, text: String, from: Lang, to: Lang): Pair<String, String> {
-        try {
-            val (out, ms) = engines.translate(s.mt, s, text, from, to, context.toList())
-            if (out.isNotBlank()) return out to "${s.mt.label.substringBefore(" ·")} $ms ms"
-        } catch (e: Exception) {
-            noteFailure(s, s.mt.name, e)
-        }
-        if (s.mt == MtChoice.MLKIT || s.offlineFallback) {
-            runCatching { engines.translate(MtChoice.MLKIT, s, text, from, to, emptyList()) }
-                .onSuccess { (out, ms) -> return out to "ML Kit $ms ms (fallback)" }
-                .onFailure { EventLog.log("mt", "ML Kit failed: ${it.message}") }
+        val chain = listOf(s.mt) + MtChoice.values().filter { it != MtChoice.MLKIT && it != s.mt && keyFor(it.name, s).isNotBlank() } +
+            listOfNotNull(MtChoice.MLKIT.takeIf { s.offlineFallback && s.mt != MtChoice.MLKIT })
+        for ((i, c) in chain.withIndex()) {
+            try {
+                val (out, ms) = engines.translate(c, s, text, from, to, if (c == MtChoice.MLKIT) emptyList() else context.toList())
+                if (out.isNotBlank()) return out to "${c.label.substringBefore(" ·")} $ms ms" + if (i == 0) "" else " (fallback)"
+            } catch (e: Exception) {
+                noteFailure(s, c.name, e)
+            }
         }
         return "…" to "translation failed"
     }
 
+    private var lastWarn = 0L
+
+    /** Logs every failure and tells the user the reason in plain words, at most every 20 s. */
     private fun noteFailure(s: AppSettings, engine: String, e: Exception) {
-        EventLog.log("engine", "$engine failed: ${e.message}")
-        if (e.message?.startsWith("no ") == true && !warnedNoKey) {
-            warnedNoKey = true
-            main.post { listener.onStatus("${e.message?.removePrefix("no ")} missing: using offline engines. Add it in Settings.") }
-        } else if (e is EngineException && e.rateLimited) {
-            main.post { listener.onStatus("Cloud limit reached for a moment: offline engines meanwhile") }
+        val msg = e.message.orEmpty()
+        EventLog.log("engine", "$engine failed: $msg")
+        val name = engine.lowercase().replaceFirstChar { it.uppercase() }
+        val why = when {
+            msg.startsWith("no ") -> "$name has no key: add it in Settings"
+            e is EngineException && e.rateLimited -> "$name free limit reached for a moment"
+            "HTTP 401" in msg || "HTTP 403" in msg -> "$name rejected the key: check it in Settings"
+            "HTTP 404" in msg || "model_not_found" in msg -> "$name model not found: check the model name in Settings"
+            Regex("HTTP 5\\d\\d").containsMatchIn(msg) -> "$name is overloaded right now"
+            e is java.io.IOException -> "$name not reachable: check internet"
+            else -> "$name failed: ${msg.take(60)}"
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastWarn > 20_000) {
+            lastWarn = now
+            main.post { listener.onStatus("$why. Using backup engine.") }
         }
     }
 
-    private fun keyFor(engine: String, s: AppSettings) = if (engine == "GEMINI") s.geminiKey else s.groqKey
+    private fun keyFor(engine: String, s: AppSettings) = (if (engine == "GEMINI") s.geminiKey else s.groqKey).trim()
 
     // ── voice output ──────────────────────────────────────────────────────
 

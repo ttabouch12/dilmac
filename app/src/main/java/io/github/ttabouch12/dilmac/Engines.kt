@@ -81,7 +81,7 @@ class Engines(private val ctx: Context) {
             .addFormDataPart("file", "speech.wav", Wav.encode(audio).toRequestBody("audio/wav".toMediaType()))
             .build()
         val json = post("groq-asr", Request.Builder().url("https://api.groq.com/openai/v1/audio/transcriptions")
-            .header("Authorization", "Bearer ${s.groqKey}").post(body).build())
+            .header("Authorization", "Bearer ${s.groqKey.trim()}").post(body).build())
         // Whisper's own "this was probably not speech" signal.
         val segs = json.optJSONArray("segments")
         if (segs != null && segs.length() > 0) {
@@ -193,20 +193,50 @@ class Engines(private val ctx: Context) {
         return Tasks.await(t.translate(text), 10, TimeUnit.SECONDS)
     }
 
+    /** Model that last worked, so a retired or overloaded first choice costs one failed call, not one per line. */
+    @Volatile private var groqModelOk: String? = null
+    @Volatile private var geminiModelOk: String? = null
+
     private fun groqChat(s: AppSettings, system: String, user: String): String {
         if (s.groqKey.isBlank()) throw EngineException("no Groq key")
-        val body = JSONObject()
-            .put("model", s.groqLlmModel)
-            .put("temperature", 0.2)
-            .put("max_tokens", 400)
-            .put("messages", JSONArray()
-                .put(JSONObject().put("role", "system").put("content", system))
-                .put(JSONObject().put("role", "user").put("content", user)))
-        val json = post("groq-llm", Request.Builder().url("https://api.groq.com/openai/v1/chat/completions")
-            .header("Authorization", "Bearer ${s.groqKey}")
-            .post(body.toString().toRequestBody("application/json".toMediaType())).build())
-        return json.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
-            .replace(Regex("(?s)<think>.*?</think>"), "") // reasoning models
+        return withFallback("groq-llm", listOf(s.groqLlmModel, "openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"),
+            groqModelOk, { groqModelOk = it }) { model ->
+            val body = JSONObject()
+                .put("model", model)
+                .put("temperature", 0.2)
+                .put("max_tokens", 1000) // reasoning models spend part of it thinking
+                .put("messages", JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", system))
+                    .put(JSONObject().put("role", "user").put("content", user)))
+            if (model.startsWith("openai/gpt-oss")) body.put("reasoning_effort", "low")
+            val json = post("groq-llm", Request.Builder().url("https://api.groq.com/openai/v1/chat/completions")
+                .header("Authorization", "Bearer ${s.groqKey.trim()}")
+                .post(body.toString().toRequestBody("application/json".toMediaType())).build())
+            json.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content")
+                .replace(Regex("(?s)<think>.*?</think>"), "").trim() // reasoning models
+        }
+    }
+
+    /**
+     * Runs [call] with each model in turn until one answers. Moves on when a model is gone (404/400 model errors),
+     * overloaded (5xx) or too slow; a bad key or the rate limit stops at once because every model would fail the same way.
+     */
+    private fun <T> withFallback(engine: String, models: List<String>, last: String?, ok: (String) -> Unit, call: (String) -> T): T {
+        val order = listOfNotNull(last).plus(models).map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        var err: Exception? = null
+        for (m in order) {
+            try {
+                return call(m).also { if (m != last) { ok(m); EventLog.log("engine", "$engine using model $m") } }
+            } catch (e: Exception) {
+                err = e
+                val msg = e.message.orEmpty()
+                val retryable = e is java.io.IOException || Regex("HTTP (404|5\\d\\d)").containsMatchIn(msg) ||
+                    (msg.contains("HTTP 400") && msg.contains("model"))
+                if (!retryable || (e is EngineException && e.rateLimited)) throw e
+                EventLog.log("engine", "$engine model $m failed, trying next: ${msg.take(100)}")
+            }
+        }
+        throw err ?: EngineException("$engine: no model")
     }
 
     private fun gemini(s: AppSettings, parts: JSONArray, system: String?, json: Boolean): String {
@@ -217,13 +247,18 @@ class Engines(private val ctx: Context) {
                 if (json) put("responseMimeType", "application/json")
             })
         if (system != null) body.put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
-        val out = post("gemini", Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/${s.geminiModel}:generateContent")
-            .header("x-goog-api-key", s.geminiKey)
-            .post(body.toString().toRequestBody("application/json".toMediaType())).build())
-        val p = out.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
-            ?: throw EngineException("Gemini returned no answer")
-        return (0 until p.length()).joinToString("") { p.getJSONObject(it).optString("text") }
+        // Flash is often "high demand" (503) on the free tier; Flash-Lite usually still answers.
+        return withFallback("gemini", listOf(s.geminiModel, "gemini-flash-lite-latest", "gemini-flash-latest"),
+            geminiModelOk, { geminiModelOk = it }) { model ->
+            val out = post("gemini", Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                .header("x-goog-api-key", s.geminiKey.trim())
+                .post(body.toString().toRequestBody("application/json".toMediaType())).build())
+            val p = out.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
+                ?: throw EngineException("Gemini returned no answer")
+            (0 until p.length()).filterNot { p.getJSONObject(it).optBoolean("thought") }
+                .joinToString("") { p.getJSONObject(it).optString("text") }
+        }
     }
 
     private fun post(engine: String, req: Request): JSONObject {
