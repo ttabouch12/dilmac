@@ -69,7 +69,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
         /** Last second of audio, so each sentence gets back the soft first syllable the detector cuts off. */
         val history = FloatArray(MicFeed.RATE)
         var total = 0L
-        var hearing = false
+        @Volatile var hearing = false
     }
 
     private class Part(val samples: FloatArray, val crosstalk: Boolean)
@@ -123,6 +123,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
     private val phoneQueue = ArrayDeque<File>()
     /** Held so the garbage collector cannot drop it mid-playback (then completion never fires and the mic stays muted). */
     private var player: MediaPlayer? = null
+    private var waitingToSpeak = false
     private val unmuteWatchdog = Runnable { EventLog.log("tts", "playback did not finish: mic back on"); finishPlayback() }
     private val pendingAudio = HashMap<String, File>()
 
@@ -515,7 +516,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
             main.post {
                 pendingAudio.remove(utteranceId)?.let {
                     phoneQueue.addLast(it)
-                    if (speakingOnPhone == 0L) playNext()
+                    if (speakingOnPhone == 0L && !waitingToSpeak) playNext()
                 }
             }
         }
@@ -526,7 +527,13 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
     }
 
     /** Plays my translated words on the phone speaker; the phone mic is muted meanwhile (no echo). */
-    private fun playNext() {
+    private fun playNext(waited: Int = 0) {
+        // Let whoever is talking finish first (the mic is muted while we speak), but don't wait more than 5 s.
+        waitingToSpeak = phoneQueue.isNotEmpty() && speakingOnPhone == 0L && phone?.hearing == true && waited < 5_000
+        if (waitingToSpeak) {
+            main.postDelayed({ playNext(waited + 250) }, 250)
+            return
+        }
         val file = phoneQueue.removeFirstOrNull() ?: return phoneDone()
         speakingOnPhone = SystemClock.elapsedRealtime()
         phone?.feed?.muted = true
