@@ -55,12 +55,20 @@ class Engines(private val ctx: Context) {
 
     // ── speech to text ────────────────────────────────────────────────────
 
-    fun transcribe(choice: AsrChoice, s: AppSettings, audio: FloatArray, langHint: Lang, prompt: String): Heard {
+    // No text prompt: Whisper copied the previous line or answered in its language (seen in tests).
+    fun transcribe(choice: AsrChoice, s: AppSettings, audio: FloatArray, langHint: Lang): Heard {
         val t0 = SystemClock.elapsedRealtime()
         val (text, lang) = when (choice) {
-            AsrChoice.GROQ -> groqWhisper(s, audio, prompt, null).let { r ->
-                // Whisper sometimes guesses a neighbouring language on short clips: retry pinned to theirs.
-                if (r.second != null && r.second != s.me.code && r.second != s.them.code) groqWhisper(s, audio, prompt, langHint.code) else r
+            AsrChoice.GROQ -> groqWhisper(s, audio, null).let { r ->
+                val pair = setOf(s.me.code, s.them.code)
+                val written = if (r.first.length >= 8) identifyLanguage(r.first) else "und"
+                when {
+                    // A neighbouring language guessed on a short clip: pin to theirs.
+                    r.second != null && r.second !in pair -> groqWhisper(s, audio, langHint.code)
+                    // Heard one language but wrote the other (Whisper translated): pin to what it heard.
+                    r.second != null && written in pair && written != r.second -> groqWhisper(s, audio, r.second)
+                    else -> r
+                }
             }
             AsrChoice.GEMINI -> geminiTranscribe(s, audio)
             AsrChoice.PHONE -> phoneTranscribe(audio, langHint, if (langHint == s.them) s.me else s.them) to null
@@ -68,14 +76,13 @@ class Engines(private val ctx: Context) {
         return Heard(Hallucinations.clean(text), lang, choice.label, SystemClock.elapsedRealtime() - t0)
     }
 
-    private fun groqWhisper(s: AppSettings, audio: FloatArray, prompt: String, language: String?): Pair<String, String?> {
+    private fun groqWhisper(s: AppSettings, audio: FloatArray, language: String?): Pair<String, String?> {
         if (s.groqKey.isBlank()) throw EngineException("no Groq key")
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("model", s.groqWhisperModel)
             .addFormDataPart("response_format", "verbose_json")
             .addFormDataPart("temperature", "0")
             .apply {
-                if (prompt.isNotBlank()) addFormDataPart("prompt", prompt.takeLast(400))
                 if (language != null) addFormDataPart("language", language)
             }
             .addFormDataPart("file", "speech.wav", Wav.encode(audio).toRequestBody("audio/wav".toMediaType()))

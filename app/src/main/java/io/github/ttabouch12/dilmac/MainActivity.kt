@@ -335,7 +335,7 @@ private fun EmptyHint(settings: AppSettings) {
             Text("💬", style = MaterialTheme.typography.displayMedium)
         }
         Spacer(Modifier.height(24.dp))
-        Text("Ready when you are", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Ready when you are", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = c.onSurface)
         Spacer(Modifier.height(8.dp))
         Text(
             "Tap the mic and put the phone between you. Each person's ${settings.them.name} turns into " +

@@ -66,6 +66,9 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
     data class VoiceOption(val name: String, val label: String, val online: Boolean)
 
     private class Channel(val forMe: Boolean, val feed: MicFeed, val vad: Vad) {
+        /** Last second of audio, so each sentence gets back the soft first syllable the detector cuts off. */
+        val history = FloatArray(MicFeed.RATE)
+        var total = 0L
         var hearing = false
     }
 
@@ -232,6 +235,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
 
     private fun onAudio(ch: Channel, chunk: FloatArray) {
         if (!running) return
+        for (x in chunk) { ch.history[(ch.total % ch.history.size).toInt()] = x; ch.total++ }
         ch.vad.acceptWaveform(chunk)
         val hearing = ch.vad.isSpeechDetected()
         if (hearing != ch.hearing) {
@@ -241,8 +245,15 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
         while (!ch.vad.empty()) {
             val seg = ch.vad.front()
             ch.vad.pop()
-            onSegment(ch, seg.samples)
+            onSegment(ch, withLeadIn(ch, seg.start.toLong(), seg.samples))
         }
+    }
+
+    private fun withLeadIn(ch: Channel, start: Long, samples: FloatArray): FloatArray {
+        val from = maxOf(0L, start - LEAD_IN, ch.total - ch.history.size)
+        if (from >= start) return samples
+        val lead = FloatArray((start - from).toInt()) { ch.history[((from + it) % ch.history.size).toInt()] }
+        return lead + samples
     }
 
     private fun onSegment(ch: Channel, samples: FloatArray) {
@@ -314,7 +325,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
 
         // Who is it? A voice fingerprint, compared with mine (if taught) and later with the others.
         val voice = MicFeed.voiceOnly(p.samples)
-        val embedding = if (!ch.forMe && voice.size >= MicFeed.RATE * 8 / 10) speakerId?.embed(voice) else null
+        val embedding = if (!ch.forMe && voice.size >= MicFeed.RATE / 2) speakerId?.embed(voice) else null
         val mine0 = myVoice
         val meSim = if (embedding != null && mine0 != null) MicFeed.cosine(embedding, mine0) else Float.NaN
 
@@ -339,7 +350,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
             mine -> ME
             !s.identifySpeakers -> 1
             embedding == null -> lastPerson
-            else -> tracker.assign(embedding, canBeNew = voice.size >= MicFeed.RATE * 3 / 2).let { (who, sim) ->
+            else -> tracker.assign(embedding, canBeNew = voice.size >= MicFeed.RATE * 6 / 5).let { (who, sim) ->
                 EventLog.log("people", "Person $who (similarity %.2f, %.1f s voice%s)".format(sim, voice.size / 16000f,
                     if (meSim.isNaN()) "" else ", me %.2f".format(meSim)))
                 who
@@ -378,13 +389,12 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
     }
 
     private fun transcribe(s: AppSettings, audio: FloatArray, hint: Lang): Heard? {
-        val prompt = context.lastOrNull()?.substringAfter(": ")?.substringBefore(" → ").orEmpty()
         // Chosen engine, then the other cloud engine if it has a key, then the phone.
         val chain = listOf(s.asr) + AsrChoice.values().filter { it.cloud && it != s.asr && keyFor(it.name, s).isNotBlank() } +
             listOfNotNull(AsrChoice.PHONE.takeIf { s.offlineFallback && s.asr != AsrChoice.PHONE })
         for ((i, c) in chain.withIndex()) {
             try {
-                val h = engines.transcribe(c, s, audio, hint, if (c == AsrChoice.PHONE) "" else prompt)
+                val h = engines.transcribe(c, s, audio, hint)
                 return if (i == 0) h else h.copy(engine = "${c.label.substringBefore(" ·")} (fallback)")
             } catch (e: Exception) {
                 noteFailure(s, c.name, e)
@@ -583,6 +593,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
         const val ME = 0
         const val UNKNOWN = -1
         const val VAD_MODEL = "silero_vad.onnx"
+        private const val LEAD_IN = MicFeed.RATE * 3 / 10
         const val DENOISE_MODEL = "gtcrn_simple.onnx"
         const val SEGMENT_MODEL = "pyannote-segmentation-3-0.int8.onnx"
         /** Similarity to my taught voice that means "this is me" / "this is certainly not me". */

@@ -349,7 +349,7 @@ class LabActivity : ComponentActivity() {
         val out = StringBuilder("Voice level: %.0f dB (far-away gate: %.0f dB)\n\n".format(MicFeed.voiceDb(audio), s.farGateDb))
         var best = ""
         for (asr in AsrChoice.entries) {
-            val r = runCatching { e.transcribe(asr, s, audio, s.them, "") }
+            val r = runCatching { e.transcribe(asr, s, audio, s.them) }
             r.onSuccess { if (best.isEmpty() || asr == AsrChoice.GROQ && it.text.isNotBlank()) best = it.text.ifBlank { best } }
             out.append("🎙 ${asr.label}\n   ").append(r.fold({ "${it.ms} ms · “${it.text}” [${it.lang ?: "?"}]" }, { "failed: ${it.message}" })).append("\n")
         }
