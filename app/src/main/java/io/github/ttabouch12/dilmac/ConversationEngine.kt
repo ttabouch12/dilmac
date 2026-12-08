@@ -121,6 +121,9 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
     private var ttsReady = false
     private var speakingOnPhone = 0L
     private val phoneQueue = ArrayDeque<File>()
+    /** Held so the garbage collector cannot drop it mid-playback (then completion never fires and the mic stays muted). */
+    private var player: MediaPlayer? = null
+    private val unmuteWatchdog = Runnable { EventLog.log("tts", "playback did not finish: mic back on"); finishPlayback() }
     private val pendingAudio = HashMap<String, File>()
 
     val isRunning get() = running
@@ -528,7 +531,7 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
         speakingOnPhone = SystemClock.elapsedRealtime()
         phone?.feed?.muted = true
         try {
-            MediaPlayer().apply {
+            player = MediaPlayer().apply {
                 setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 setDataSource(file.path)
@@ -536,15 +539,23 @@ class ConversationEngine(private val ctx: Context, private val listener: Listene
                 audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                     .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                     ?.let { setPreferredDevice(it) }
-                setOnCompletionListener { it.release(); file.delete(); playNext() }
-                setOnErrorListener { mp, _, _ -> mp.release(); file.delete(); playNext(); true }
+                setOnCompletionListener { finishPlayback(); file.delete() }
+                setOnErrorListener { _, _, _ -> finishPlayback(); file.delete(); true }
                 start()
+                main.postDelayed(unmuteWatchdog, duration.coerceAtLeast(0) + 2_000L)
             }
         } catch (e: Exception) {
             EventLog.log("tts", "speaker playback failed: ${e.message}")
             file.delete()
             playNext()
         }
+    }
+
+    private fun finishPlayback() {
+        main.removeCallbacks(unmuteWatchdog)
+        player?.release()
+        player = null
+        playNext()
     }
 
     private fun phoneDone() {
