@@ -22,9 +22,12 @@
         <activity
             android:name=".LabActivity"
             android:exported="false"
-            android:label="Dilmaç Lab"
+            android:label="Diagnostics"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".SettingsActivity" android:exported="false" android:label="Settings" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".HistoryActivity" android:exported="false" android:label="Saved conversations" />
+        <activity android:name=".LogsActivity" android:exported="false" android:label="Logs" />
         <activity
             android:name=".MainActivity"
             android:exported="true">

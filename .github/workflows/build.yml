@@ -27,13 +27,17 @@ jobs:
         run: |
           if [ -n "$KS" ]; then mkdir -p ~/.android && echo "$KS" | base64 -d > ~/.android/debug.keystore; fi
 
-      - name: Fetch speaker-ID library and voice model
+      - name: Fetch sherpa-onnx library and voice models
         run: |
           mkdir -p app/libs app/src/main/assets
           base=https://github.com/k2-fsa/sherpa-onnx/releases/download
           curl -sSfL -o app/libs/sherpa-onnx-1.13.8.aar $base/v1.13.8/sherpa-onnx-1.13.8.aar
           curl -sSfL -o app/src/main/assets/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx \
             $base/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+          curl -sSfL -o app/src/main/assets/silero_vad.onnx $base/asr-models/silero_vad.onnx
+          curl -sSfL -o app/src/main/assets/gtcrn_simple.onnx $base/speech-enhancement-models/gtcrn_simple.onnx
+          curl -sSfL $base/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 | tar xj -C /tmp
+          cp /tmp/sherpa-onnx-pyannote-segmentation-3-0/model.int8.onnx app/src/main/assets/pyannote-segmentation-3-0.int8.onnx
 
       - name: Test and build
         shell: bash

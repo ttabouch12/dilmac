@@ -77,6 +77,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslatorOptions
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import kotlin.concurrent.thread
 
 /**
@@ -114,8 +116,10 @@ class LabActivity : ComponentActivity() {
     private val voices = Check("Voices")
     private val headset = Check("Headset mic (both sides at once)")
     private val separation = Check("Telling people apart")
-    private val continuous = Check("Continuous listening")
-    private val checks = listOf(mic, speechThem, speechMe, translation, voices, headset, separation, continuous)
+    private val cloud = Check("Cloud engines (Groq / Gemini keys)")
+    private val models = Check("Voice detection, noise and speaker models")
+    private val checks = listOf(mic, cloud, models, speechThem, speechMe, translation, voices, headset, separation)
+    private var compare by mutableStateOf("Records 5 seconds of speech and runs it through every engine, with timings.")
 
     private val askMic = registerForActivityResult(ActivityResultContracts.RequestPermission()) { runChecks() }
 
@@ -138,7 +142,7 @@ class LabActivity : ComponentActivity() {
             DilmacTheme {
                 Scaffold(topBar = {
                     LargeTopAppBar(
-                        title = { Text("Health check", fontWeight = FontWeight.Bold) },
+                        title = { Text("Diagnostics", fontWeight = FontWeight.Bold) },
                         navigationIcon = { IconButton(onClick = ::finish) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                     )
                 }) { padding ->
@@ -154,6 +158,7 @@ class LabActivity : ComponentActivity() {
                         }
                         items(checks) { CheckRow(it) }
                         item { SpeedCard() }
+                        item { CompareCard() }
                         item {
                             TextButton(onClick = { advanced = !advanced }) { Text(if (advanced) "Hide advanced" else "Advanced: cloud test and log") }
                         }
@@ -199,7 +204,8 @@ class LabActivity : ComponentActivity() {
         checkVoices()
         checkHeadset()
         thread { checkSeparation() }
-        if (hasMic()) checkContinuous() else continuous.set(State.WARN, "Needs the microphone first")
+        checkCloud()
+        checkModels()
         main.postDelayed({ running = false }, 3500)
     }
 
@@ -297,49 +303,66 @@ class LabActivity : ComponentActivity() {
         else separation.set(State.OK, "Voice model ready (${SystemClock.elapsedRealtime() - t0} ms)")
     }
 
-    /** Streams 3 s of our own mic into the recogniser the way Continuous mode does, and sees if it's accepted. */
-    private fun checkContinuous() {
-        val feed = MicFeed()
-        if (!feed.start()) {
-            continuous.set(State.FAIL, "The mic is busy in another app")
-            return
-        }
-        val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
-        var decided = false
-        fun decide(state: State, text: String) {
-            if (decided) return
-            decided = true
-            continuous.set(state, text)
-            r.cancel(); r.destroy(); feed.stop()
-        }
-        r.setRecognitionListener(object : RecognitionListener {
-            override fun onError(error: Int) = when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> decide(State.OK, "Supported: listening never stops")
-                else -> decide(State.WARN, "Not supported here (error $error): the app falls back to sentence by sentence")
+    private fun checkCloud() {
+        val s = SettingsStore.load(this)
+        thread {
+            val http = OkHttpClient()
+            fun probe(url: String, header: Pair<String, String>): String = runCatching {
+                http.newCall(Request.Builder().url(url).header(header.first, header.second).build()).execute().use { "HTTP ${it.code}" }
+            }.getOrElse { "unreachable (${it.javaClass.simpleName})" }
+            val groq = if (s.groqKey.isBlank()) "no key" else probe("https://api.groq.com/openai/v1/models", "Authorization" to "Bearer ${s.groqKey}")
+            val gemini = if (s.geminiKey.isBlank()) "no key" else probe("https://generativelanguage.googleapis.com/v1beta/models", "x-goog-api-key" to s.geminiKey)
+            val text = "Groq: ${if (groq == "HTTP 200") "working" else groq} · Gemini: ${if (gemini == "HTTP 200") "working" else gemini}"
+            if (groq == "HTTP 200" || gemini == "HTTP 200") cloud.set(State.OK, text)
+            else cloud.set(State.WARN, "$text. Without a working key, offline engines are used.", "Add key") {
+                startActivity(Intent(this, SettingsActivity::class.java))
             }
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onResults(results: Bundle?) = decide(State.OK, "Supported: listening never stops")
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-            override fun onSegmentResults(segmentResults: Bundle) = decide(State.OK, "Supported: listening never stops")
-            override fun onEndOfSegmentedSession() = decide(State.OK, "Supported: listening never stops")
-        })
-        val pipe = feed.openPipe()
-        r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, them.tag)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
-            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, MicFeed.RATE)
-            putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
-        })
-        // Still running after 3 s without complaint = accepted.
-        main.postDelayed({ decide(State.OK, "Supported: listening never stops"); try { pipe.close() } catch (e: Exception) { } }, 3000)
+        }
+    }
+
+    private fun checkModels() {
+        val names = listOf(ConversationEngine.VAD_MODEL, ConversationEngine.DENOISE_MODEL, ConversationEngine.SEGMENT_MODEL, SpeakerId.MODEL)
+        val missing = names.filter { runCatching { assets.open(it).close() }.isFailure }
+        if (missing.isEmpty()) models.set(State.OK, "Voice detector, noise filter, speaker splitter and voice fingerprints ready")
+        else models.set(State.FAIL, "Missing from this build: ${missing.joinToString()}")
+    }
+
+    // ── engine comparison ────────────────────────────────────────────────
+
+    private fun compareEngines() {
+        if (!hasMic()) { askMic.launch(Manifest.permission.RECORD_AUDIO); return }
+        val s = SettingsStore.load(this)
+        val chunks = ArrayList<FloatArray>()
+        val feed = MicFeed()
+        if (!feed.start { synchronized(chunks) { chunks += it } }) { compare = "The microphone is busy."; return }
+        compare = "Recording 5 s: say a sentence in ${s.them.name} now…"
+        main.postDelayed({
+            feed.stop()
+            val audio = synchronized(chunks) { chunks.flatMap { it.asList() }.toFloatArray() }
+            compare = "Running every engine…"
+            thread { runComparison(s, audio) }
+        }, 5000)
+    }
+
+    private fun runComparison(s: AppSettings, audio: FloatArray) {
+        val e = Engines(this)
+        val out = StringBuilder("Voice level: %.0f dB (far-away gate: %.0f dB)\n\n".format(MicFeed.voiceDb(audio), s.farGateDb))
+        var best = ""
+        for (asr in AsrChoice.entries) {
+            val r = runCatching { e.transcribe(asr, s, audio, s.them, "") }
+            r.onSuccess { if (best.isEmpty() || asr == AsrChoice.GROQ && it.text.isNotBlank()) best = it.text.ifBlank { best } }
+            out.append("🎙 ${asr.label}\n   ").append(r.fold({ "${it.ms} ms · “${it.text}” [${it.lang ?: "?"}]" }, { "failed: ${it.message}" })).append("\n")
+        }
+        if (best.isNotBlank()) {
+            out.append("\n")
+            for (mt in MtChoice.entries) {
+                val r = runCatching { e.translate(mt, s, best, s.them, s.me, emptyList()) }
+                out.append("🌐 ${mt.label}\n   ").append(r.fold({ "${it.second} ms · ${it.first}" }, { "failed: ${it.message}" })).append("\n")
+            }
+        }
+        e.close()
+        log(out.toString())
+        runOnUiThread { compare = out.toString() }
     }
 
     // ── speed test ────────────────────────────────────────────────────────
@@ -459,6 +482,19 @@ class LabActivity : ComponentActivity() {
                 Text(speed, style = MaterialTheme.typography.bodyLarge)
                 Spacer(Modifier.height(12.dp))
                 Button(onClick = ::speedTest) { Text("🎙  Say something") }
+            }
+        }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun CompareCard() {
+        Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(28.dp)) {
+            Column(Modifier.padding(20.dp)) {
+                Text("Compare engines", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                SelectionContainer { Text(compare, style = MaterialTheme.typography.bodyMedium) }
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = ::compareEngines) { Text("🎙  Record and compare") }
             }
         }
     }

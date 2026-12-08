@@ -42,6 +42,16 @@ class SpeakersAndLanguagesTest {
     }
 
     @Test
+    fun loudnessIgnoresPauses() {
+        val frame = MicFeed.RATE * 3 / 100
+        val audio = FloatArray(frame * 10)
+        for (i in 0 until frame * 4) audio[i] = if (i % 2 == 0) 0.1f else -0.1f // 4 voiced frames, 6 silent
+        val db = MicFeed.voiceDb(audio)
+        assertTrue("got $db", db > -24f && db < -16f) // ~-20 dBFS, not dragged down by the silence
+        assertTrue(MicFeed.voiceDb(FloatArray(frame * 5)) <= -100f)
+    }
+
+    @Test
     fun languagesNeedTranslationAndSpeech() {
         val langs = Languages.build(
             mlKit = setOf("en", "tr", "he", "ar"),

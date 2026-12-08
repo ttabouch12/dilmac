@@ -45,7 +45,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -54,6 +55,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -92,36 +94,24 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import io.github.ttabouch12.dilmac.LiveTranslator.Line
-import io.github.ttabouch12.dilmac.LiveTranslator.Mode
+import io.github.ttabouch12.dilmac.ConversationEngine.Line
 import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
-    private lateinit var engine: LiveTranslator
+    private lateinit var engine: ConversationEngine
     private val lines = mutableStateListOf<Line>()
     private val languages = mutableStateListOf(Languages.ENGLISH, Languages.TURKISH)
     private var status by mutableStateOf("Tap the mic and start talking")
     private var listening by mutableStateOf(false)
-    private var settings by mutableStateOf(Settings())
-
-    /** Everything the user can change; saved between launches. */
-    data class Settings(
-        val me: Lang = Languages.ENGLISH,
-        val them: Lang = Languages.TURKISH,
-        val speakToThem: Boolean = true,
-        val speakToMe: Boolean = false,
-        val identifySpeakers: Boolean = true,
-        val headsetMic: Boolean = true,
-        val mode: Mode = Mode.CONTINUOUS,
-        val voiceForThem: String? = null,
-        val voiceForMe: String? = null,
-    )
+    private var hearing by mutableStateOf(false)
+    private var settings by mutableStateOf(AppSettings())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        engine = LiveTranslator(this, object : LiveTranslator.Listener {
+        EventLog.init(this)
+        engine = ConversationEngine(this, object : ConversationEngine.Listener {
             override fun onLine(line: Line) {
                 val i = lines.indexOfFirst { it.id == line.id }
                 if (i >= 0) lines[i] = line else lines.add(line)
@@ -134,8 +124,12 @@ class MainActivity : ComponentActivity() {
             override fun onStatus(text: String) {
                 status = text
             }
+
+            override fun onHearing(hearing: Boolean) {
+                this@MainActivity.hearing = hearing
+            }
         })
-        load()
+        update(SettingsStore.load(this))
         Languages.load(this) { found ->
             languages.clear()
             languages.addAll(found)
@@ -154,10 +148,9 @@ class MainActivity : ComponentActivity() {
                     languages = languages,
                     status = status,
                     listening = listening,
+                    hearing = hearing,
                     settings = settings,
                     level = { engine.level() },
-                    voices = { lang -> engine.voices(lang) },
-                    onPreview = { name, forThem -> engine.preview(name, forThem) },
                     onSettings = ::update,
                     onMic = {
                         when {
@@ -166,58 +159,25 @@ class MainActivity : ComponentActivity() {
                             else -> askMic.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
-                    onClear = { lines.clear(); engine.resetSpeakers() },
-                    onLab = {
-                        switchListening(false)
-                        startActivity(Intent(this, LabActivity::class.java))
-                    },
+                    onClear = { lines.clear(); engine.newConversation() },
+                    onOpenSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+                    onOpenHistory = { startActivity(Intent(this, HistoryActivity::class.java)) },
                 )
             }
         }
     }
 
-    private fun update(s: Settings) {
-        settings = s
-        engine.speakToThem = s.speakToThem
-        engine.speakToMe = s.speakToMe
-        engine.identifySpeakers = s.identifySpeakers
-        engine.voiceForThem = s.voiceForThem
-        engine.voiceForMe = s.voiceForMe
-        if (engine.headsetMic != s.headsetMic) {
-            engine.headsetMic = s.headsetMic
-            if (listening) { engine.stop(); engine.start() }
-        }
-        engine.preferredMode = s.mode
-        engine.setLanguages(s.me, s.them)
-        getSharedPreferences("settings", MODE_PRIVATE).edit()
-            .putString("me", "${s.me.code}|${s.me.tag}|${s.me.name}")
-            .putString("them", "${s.them.code}|${s.them.tag}|${s.them.name}")
-            .putBoolean("speakToThem", s.speakToThem)
-            .putBoolean("speakToMe", s.speakToMe)
-            .putBoolean("identifySpeakers", s.identifySpeakers)
-            .putBoolean("headsetMic", s.headsetMic)
-            .putString("mode", s.mode.name)
-            .putString("voiceForThem", s.voiceForThem)
-            .putString("voiceForMe", s.voiceForMe)
-            .apply()
+    override fun onResume() {
+        super.onResume()
+        // Settings may have changed on the settings screen.
+        update(SettingsStore.load(this))
+        engine.reloadMyVoice()
     }
 
-    private fun load() {
-        val p = getSharedPreferences("settings", MODE_PRIVATE)
-        fun lang(key: String, default: Lang) = p.getString(key, null)?.split("|")
-            ?.takeIf { it.size == 3 }?.let { Lang(it[0], it[1], it[2], installed = true) } ?: default
-        update(Settings(
-            me = lang("me", Languages.ENGLISH),
-            them = lang("them", Languages.TURKISH),
-            speakToThem = p.getBoolean("speakToThem", true),
-            speakToMe = p.getBoolean("speakToMe", false),
-            identifySpeakers = p.getBoolean("identifySpeakers", true),
-            headsetMic = p.getBoolean("headsetMic", true),
-            mode = runCatching { Mode.valueOf(p.getString("mode", null)!!) }.getOrDefault(Mode.CONTINUOUS)
-                .let { if (it == Mode.BASIC) Mode.CONTINUOUS else it },
-            voiceForThem = p.getString("voiceForThem", null),
-            voiceForMe = p.getString("voiceForMe", null),
-        ))
+    private fun update(s: AppSettings) {
+        settings = s
+        engine.apply(s)
+        SettingsStore.save(this, s)
     }
 
     private fun switchListening(on: Boolean) {
@@ -239,23 +199,21 @@ class MainActivity : ComponentActivity() {
 
 // ── screen ───────────────────────────────────────────────────────────────
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ConversationScreen(
     lines: List<Line>,
     languages: List<Lang>,
     status: String,
     listening: Boolean,
-    settings: MainActivity.Settings,
+    hearing: Boolean,
+    settings: AppSettings,
     level: () -> Float,
-    voices: (Lang) -> List<LiveTranslator.VoiceOption>,
-    onPreview: (String?, Boolean) -> Unit,
-    onSettings: (MainActivity.Settings) -> Unit,
+    onSettings: (AppSettings) -> Unit,
     onMic: () -> Unit,
     onClear: () -> Unit,
-    onLab: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenHistory: () -> Unit,
 ) {
-    var showSheet by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf<String?>(null) } // "me" or "them"
     val c = MaterialTheme.colorScheme
 
@@ -265,18 +223,12 @@ private fun ConversationScreen(
             .background(Brush.verticalGradient(listOf(c.primaryContainer.copy(alpha = 0.55f), c.surface, c.surface)))
     ) {
         Column(Modifier.fillMaxSize()) {
-            Header(status, listening, lines.isNotEmpty(), onClear, onSettings = { showSheet = true })
+            Header(status, listening, lines.isNotEmpty(), onClear, onHistory = onOpenHistory, onSettings = onOpenSettings)
             LanguageCard(settings, onPick = { picking = it }, onSwap = { onSettings(settings.copy(me = settings.them, them = settings.me)) })
             Box(Modifier.weight(1f)) {
-                if (lines.isEmpty()) EmptyHint(settings) else Conversation(lines)
+                if (lines.isEmpty() && !(listening && hearing)) EmptyHint(settings) else Conversation(lines, listening && hearing)
             }
-            Dock(listening, settings, level, onSettings, onMic)
-        }
-    }
-
-    if (showSheet) {
-        ModalBottomSheet(onDismissRequest = { showSheet = false }) {
-            SettingsSheet(settings, voices, onPreview, onSettings, onLab = { showSheet = false; onLab() })
+            Dock(listening, settings, level, onSettings, onMic, onOpenSettings)
         }
     }
 
@@ -303,7 +255,7 @@ private fun ConversationScreen(
 }
 
 @Composable
-private fun Header(status: String, listening: Boolean, hasLines: Boolean, onClear: () -> Unit, onSettings: () -> Unit) {
+private fun Header(status: String, listening: Boolean, hasLines: Boolean, onClear: () -> Unit, onHistory: () -> Unit, onSettings: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().statusBarsPadding().padding(start = 20.dp, end = 8.dp, top = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -312,7 +264,8 @@ private fun Header(status: String, listening: Boolean, hasLines: Boolean, onClea
             Text("Dilmaç", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Black)
             StatusPill(status, listening)
         }
-        IconButton(onClick = onClear, enabled = hasLines) { Icon(Icons.Default.Delete, "Clear conversation") }
+        IconButton(onClick = onClear, enabled = hasLines) { Icon(Icons.Default.Add, "New conversation") }
+        IconButton(onClick = onHistory) { Icon(Icons.AutoMirrored.Filled.List, "Saved conversations") }
         IconButton(onClick = onSettings) { Icon(Icons.Default.Settings, "Settings") }
     }
 }
@@ -335,7 +288,7 @@ private fun StatusPill(status: String, listening: Boolean) {
 
 /** "They speak  ⇄  I speak" with flags, tappable, and a swap button that spins. */
 @Composable
-private fun LanguageCard(settings: MainActivity.Settings, onPick: (String) -> Unit, onSwap: () -> Unit) {
+private fun LanguageCard(settings: AppSettings, onPick: (String) -> Unit, onSwap: () -> Unit) {
     var turns by remember { mutableFloatStateOf(0f) }
     val spin by animateFloatAsState(turns, spring(dampingRatio = 0.55f), label = "swap")
     ElevatedCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), shape = RoundedCornerShape(28.dp)) {
@@ -363,13 +316,8 @@ private fun LangSide(caption: String, lang: Lang, modifier: Modifier, onClick: (
     }
 }
 
-private fun flag(tag: String): String {
-    val region = Locale.forLanguageTag(tag).country.takeIf { it.length == 2 } ?: return "🌐"
-    return region.uppercase().map { String(Character.toChars(0x1F1E6 + (it - 'A'))) }.joinToString("")
-}
-
 @Composable
-private fun EmptyHint(settings: MainActivity.Settings) {
+private fun EmptyHint(settings: AppSettings) {
     val c = MaterialTheme.colorScheme
     val float by rememberInfiniteTransition(label = "float").animateFloat(
         -6f, 6f, infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "y",
@@ -390,8 +338,8 @@ private fun EmptyHint(settings: MainActivity.Settings) {
         Text("Ready when you are", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text(
-            "Tap the mic. ${settings.them.name} turns into ${settings.me.name} captions as they talk, " +
-                "and your words are spoken back in ${settings.them.name}.",
+            "Tap the mic and put the phone between you. Each person's ${settings.them.name} turns into " +
+                "${settings.me.name}, in their own colour. Far-away voices and noise are ignored.",
             style = MaterialTheme.typography.bodyMedium,
             color = c.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -400,10 +348,13 @@ private fun EmptyHint(settings: MainActivity.Settings) {
 }
 
 @Composable
-private fun Conversation(lines: List<Line>) {
+private fun Conversation(lines: List<Line>, hearing: Boolean) {
     val list = rememberLazyListState()
-    val last = lines.last()
-    LaunchedEffect(lines.size, last.translation) { list.animateScrollToItem(lines.lastIndex) }
+    val last = lines.lastOrNull()
+    LaunchedEffect(lines.size, last?.translation, hearing) {
+        val end = lines.size + (if (hearing) 1 else 0) - 1
+        if (end >= 0) list.animateScrollToItem(end)
+    }
     LazyColumn(
         state = list,
         modifier = Modifier.fillMaxSize(),
@@ -411,6 +362,7 @@ private fun Conversation(lines: List<Line>) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         items(lines, key = { it.id }) { Bubble(it, Modifier.animateItem()) }
+        if (hearing) item(key = "hearing") { HearingRow(Modifier.animateItem()) }
     }
 }
 
@@ -419,7 +371,7 @@ private fun Conversation(lines: List<Line>) {
 private fun speakerColors(speaker: Int): Pair<Color, Color> {
     val c = MaterialTheme.colorScheme
     return when {
-        speaker == LiveTranslator.ME -> c.primary to c.onPrimary
+        speaker == ConversationEngine.ME -> c.primary to c.onPrimary
         speaker <= 0 -> c.surfaceContainerHighest to c.onSurface
         else -> listOf(
             c.secondaryContainer to c.onSecondaryContainer,
@@ -432,12 +384,13 @@ private fun speakerColors(speaker: Int): Pair<Color, Color> {
 
 @Composable
 private fun Bubble(line: Line, modifier: Modifier) {
+    if (line.speaker == ConversationEngine.UNKNOWN && !line.final) return PendingBubble(modifier)
     val mine = line.mine
     val (bg, fg) = speakerColors(line.speaker)
     val color by animateColorAsState(bg, label = "bubble")
     val label = when {
         mine -> "Me"
-        line.speaker == LiveTranslator.UNKNOWN -> "…"
+        line.speaker == ConversationEngine.UNKNOWN -> "…"
         else -> "P${line.speaker}"
     }
     Row(
@@ -462,19 +415,53 @@ private fun Bubble(line: Line, modifier: Modifier) {
                     Text("Person ${line.speaker}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(2.dp))
                 }
-                // Big text = what the reader needs: my language for me, theirs for them.
-                Text(
-                    line.translation,
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.alpha(if (line.final) 1f else 0.75f),
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(line.original, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.alpha(0.7f))
-                if (!line.final) TypingDots()
+                if (line.crosstalk) {
+                    Text("⚠ people talking at once: may be mixed", style = MaterialTheme.typography.labelSmall, modifier = Modifier.alpha(0.8f))
+                    Spacer(Modifier.height(2.dp))
+                }
+                if (!line.final) {
+                    Text("Translating…", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.alpha(0.75f))
+                    TypingDots()
+                } else {
+                    // Big text = what the reader needs: my language for me, theirs for them.
+                    Text(line.translation, style = MaterialTheme.typography.titleLarge)
+                    Spacer(Modifier.height(4.dp))
+                    Text(line.original, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.alpha(0.7f))
+                    if (line.note.isNotEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(line.note, style = MaterialTheme.typography.labelSmall, modifier = Modifier.alpha(0.5f))
+                    }
+                }
             }
         }
         Spacer(Modifier.width(8.dp))
         if (mine) Avatar(label, color, fg)
+    }
+}
+
+@Composable
+private fun PendingBubble(modifier: Modifier) {
+    Row(modifier.fillMaxWidth().padding(start = 42.dp)) {
+        Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Listening to who said what", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.alpha(0.75f))
+                Spacer(Modifier.width(8.dp))
+                TypingDots()
+            }
+        }
+    }
+}
+
+@Composable
+private fun HearingRow(modifier: Modifier) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+            Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Someone is talking", style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.width(8.dp))
+                TypingDots()
+            }
+        }
     }
 }
 
@@ -506,38 +493,27 @@ private fun TypingDots() {
 @Composable
 private fun Dock(
     listening: Boolean,
-    settings: MainActivity.Settings,
+    settings: AppSettings,
     level: () -> Float,
-    onSettings: (MainActivity.Settings) -> Unit,
+    onSettings: (AppSettings) -> Unit,
     onMic: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     Surface(tonalElevation = 4.dp, shape = RoundedCornerShape(topStart = 36.dp, topEnd = 36.dp)) {
         Column(
             Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            ModeSwitch(settings.mode) { onSettings(settings.copy(mode = it)) }
-            Spacer(Modifier.height(14.dp))
+            AssistChip(
+                onClick = onOpenSettings,
+                label = { Text("🎙 ${settings.asr.label.substringBefore(" ·")}  ·  🌐 ${settings.mt.label.substringBefore(" ·")}") },
+            )
+            Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
                 DockToggle("🔊", "Say aloud", settings.speakToThem) { onSettings(settings.copy(speakToThem = it)) }
                 MicButton(listening, level, onMic)
                 DockToggle("🎧", "Hear them", settings.speakToMe) { onSettings(settings.copy(speakToMe = it)) }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ModeSwitch(mode: Mode, onPick: (Mode) -> Unit) {
-    val options = listOf(Mode.CONTINUOUS to "Continuous", Mode.SENTENCE to "Sentence by sentence")
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        options.forEachIndexed { i, (m, label) ->
-            SegmentedButton(
-                selected = mode == m,
-                onClick = { onPick(m) },
-                shape = SegmentedButtonDefaults.itemShape(i, options.size),
-            ) { Text(label, maxLines = 1) }
         }
     }
 }
@@ -602,145 +578,3 @@ private fun MicButton(listening: Boolean, level: () -> Float, onClick: () -> Uni
     }
 }
 
-// ── settings ─────────────────────────────────────────────────────────────
-
-@Composable
-private fun SettingsSheet(
-    settings: MainActivity.Settings,
-    voices: (Lang) -> List<LiveTranslator.VoiceOption>,
-    onPreview: (String?, Boolean) -> Unit,
-    onSettings: (MainActivity.Settings) -> Unit,
-    onLab: () -> Unit,
-) {
-    var pickVoiceFor by remember { mutableStateOf<String?>(null) } // "them" or "me"
-    Column(Modifier.padding(bottom = 24.dp)) {
-        Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp))
-        Section("Listening")
-        SwitchRow("Headset mic for me", "You on your Bluetooth headset, them on the phone: both translated even when talking at once. Headset audio becomes call-quality.", settings.headsetMic) {
-            onSettings(settings.copy(headsetMic = it))
-        }
-        SwitchRow("Tell people apart", "Recognise voices as Person 1, 2, 3… (offline)", settings.identifySpeakers) {
-            onSettings(settings.copy(identifySpeakers = it))
-        }
-        Section("Voices")
-        ListItem(
-            headlineContent = { Text("Voice they hear (${settings.them.name})") },
-            supportingContent = { Text(voiceLabel(settings.voiceForThem, voices(settings.them))) },
-            modifier = Modifier.clickable { pickVoiceFor = "them" },
-        )
-        ListItem(
-            headlineContent = { Text("Voice I hear (${settings.me.name})") },
-            supportingContent = { Text(voiceLabel(settings.voiceForMe, voices(settings.me)) + " · Person 2, 3… get other voices") },
-            modifier = Modifier.clickable { pickVoiceFor = "me" },
-        )
-        HorizontalDivider(Modifier.padding(vertical = 8.dp))
-        ListItem(
-            headlineContent = { Text("Health check") },
-            supportingContent = { Text("Check that everything works on this phone, and fix what doesn't") },
-            modifier = Modifier.clickable(onClick = onLab),
-        )
-    }
-
-    pickVoiceFor?.let { who ->
-        val forThem = who == "them"
-        val lang = if (forThem) settings.them else settings.me
-        VoicePicker(
-            title = if (forThem) "Voice they hear" else "Voice I hear",
-            options = voices(lang),
-            selected = if (forThem) settings.voiceForThem else settings.voiceForMe,
-            onPreview = { onPreview(it, forThem) },
-            onPick = {
-                onSettings(if (forThem) settings.copy(voiceForThem = it) else settings.copy(voiceForMe = it))
-                pickVoiceFor = null
-            },
-            onDismiss = { pickVoiceFor = null },
-        )
-    }
-}
-
-private fun voiceLabel(name: String?, options: List<LiveTranslator.VoiceOption>) =
-    options.firstOrNull { it.name == name }?.let { it.label + if (it.online) " · HD online" else "" } ?: "Phone default"
-
-@Composable
-private fun Section(title: String) {
-    Text(
-        title.uppercase(),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 4.dp),
-    )
-}
-
-@Composable
-private fun SwitchRow(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = { Text(detail) },
-        trailingContent = { Switch(checked = checked, onCheckedChange = onChange) },
-        modifier = Modifier.clickable { onChange(!checked) },
-    )
-}
-
-@Composable
-private fun VoicePicker(
-    title: String,
-    options: List<LiveTranslator.VoiceOption>,
-    selected: String?,
-    onPreview: (String?) -> Unit,
-    onPick: (String?) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            LazyColumn(Modifier.heightIn(max = 460.dp)) {
-                item {
-                    VoiceRow("Phone default", null, selected == null, { onPreview(null) }) { onPick(null) }
-                }
-                items(options, key = { it.name }) { v ->
-                    VoiceRow(v.label, if (v.online) "HD · natural · needs internet" else "Offline", selected == v.name, { onPreview(v.name) }) { onPick(v.name) }
-                }
-                if (options.isEmpty()) item { Text("No extra voices found. Install more in Android Settings → Text-to-speech → Google → Install voice data.") }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
-    )
-}
-
-@Composable
-private fun VoiceRow(label: String, detail: String?, selected: Boolean, onPreview: () -> Unit, onPick: () -> Unit) {
-    val sub: (@Composable () -> Unit)? = detail?.let { { Text(it) } }
-    val tick: (@Composable () -> Unit)? = if (selected) { { Icon(Icons.Default.Check, "Selected") } } else null
-    ListItem(
-        leadingContent = { IconButton(onClick = onPreview) { Icon(Icons.Default.PlayArrow, "Preview $label") } },
-        headlineContent = { Text(label) },
-        supportingContent = sub,
-        trailingContent = tick,
-        modifier = Modifier.clickable(onClick = onPick),
-    )
-}
-
-@Composable
-private fun LanguagePicker(title: String, languages: List<Lang>, selected: Lang, onPick: (Lang) -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                items(languages, key = { it.code }) { lang ->
-                    val note: (@Composable () -> Unit)? = if (lang.installed) null else { { Text("Downloads on first use") } }
-                    val tick: (@Composable () -> Unit)? = if (lang.code != selected.code) null else { { Icon(Icons.Default.Check, "Selected") } }
-                    ListItem(
-                        leadingContent = { Text(flag(lang.tag), style = MaterialTheme.typography.titleLarge) },
-                        headlineContent = { Text(lang.name) },
-                        supportingContent = note,
-                        trailingContent = tick,
-                        modifier = Modifier.clickable { onPick(lang) },
-                    )
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
-}

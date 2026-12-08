@@ -6,44 +6,36 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
-import java.io.IOException
-import java.io.OutputStream
 import kotlin.concurrent.thread
+import kotlin.math.log10
 import kotlin.math.sqrt
 
 /**
- * The app's single microphone stream. Android gives the mic to one recorder at a time, so the
- * speech recogniser listens through [openPipe] instead of opening the mic itself, and the same
- * audio is kept (last 20 s) for voice fingerprints. Audio recorded while no recogniser is
- * attached (between sessions) is replayed into the next pipe, so no words are lost.
+ * One microphone. Hands every 100 ms of audio to [start]'s sink (for voice detection) and keeps
+ * the last 20 s so a sentence can be cut out again later.
  */
 class MicFeed(
     private val source: Int = MediaRecorder.AudioSource.VOICE_RECOGNITION,
     private val device: AudioDeviceInfo? = null,
 ) {
     private val ring = FloatArray(RATE * 20)
+    @Volatile private var written = 0L
+    @Volatile private var running = false
+    @Volatile private var generation = 0
+    /** Feed silence instead of the mic, e.g. while our own voice plays from the speaker. */
+    @Volatile var muted = false
     /** Loudness of the last 100 ms, 0..1, for the on-screen level meter. */
     @Volatile var level = 0f
         private set
-    /** [position] at the end of the last moment someone was speaking. */
-    @Volatile var lastVoice = 0L
-        private set
-    @Volatile private var written = 0L
-    @Volatile private var running = false
-    /** Feed silence instead of the mic, e.g. while our own voice plays from the speaker. */
-    @Volatile var muted = false
-    @Volatile private var next: OutputStream? = null
-    @Volatile private var generation = 0
 
-    /** Total samples recorded so far; use as a timestamp for [slice]. */
+    /** Total samples recorded so far. */
     fun position() = written
 
-    @SuppressLint("MissingPermission") // caller only starts after the mic permission is granted
-    fun start(): Boolean {
+    @SuppressLint("MissingPermission") // callers only start after the mic permission is granted
+    fun start(sink: (FloatArray) -> Unit): Boolean {
         if (running) return true
         val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val r = AudioRecord(source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 8)
@@ -53,68 +45,26 @@ class MicFeed(
         running = true
         r.startRecording()
         thread(name = "mic") {
-            val buf = ShortArray(RATE / 10) // 100 ms
-            var out: OutputStream? = null
-            val backlog = ArrayDeque<ByteArray>()
+            val buf = ShortArray(RATE / 10)
             while (running && generation == gen) {
                 val n = r.read(buf, 0, buf.size)
                 if (n <= 0) continue
-                if (muted) buf.fill(0.toShort(), 0, n)
+                val chunk = FloatArray(n) { if (muted) 0f else buf[it] / 32768f }
                 val base = written
                 var sum = 0f
                 for (i in 0 until n) {
-                    val v = buf[i] / 32768f
-                    ring[((base + i) % ring.size).toInt()] = v
-                    sum += v * v
+                    ring[((base + i) % ring.size).toInt()] = chunk[i]
+                    sum += chunk[i] * chunk[i]
                 }
                 written = base + n
-                val rms = sqrt(sum / n)
-                level = minOf(1f, rms * 8)
-                if (rms > SPEECH_RMS) lastVoice = base + n
-                val bytes = ByteArray(n * 2)
-                for (i in 0 until n) { bytes[2 * i] = buf[i].toInt().toByte(); bytes[2 * i + 1] = (buf[i].toInt() shr 8).toByte() }
-                next?.let { fresh ->
-                    next = null
-                    closeQuietly(out)
-                    out = fresh
-                    while (backlog.isNotEmpty() && write(fresh, backlog.first())) backlog.removeFirst()
-                }
-                val o = out
-                if (o == null || !write(o, bytes)) {
-                    out = null
-                    backlog.addLast(bytes)
-                    while (backlog.size > 20) backlog.removeFirst() // keep the last 2 s
-                }
+                level = minOf(1f, sqrt(sum / n) * 8)
+                sink(chunk)
             }
-            closeQuietly(out)
             level = 0f
             r.stop()
             r.release()
         }
         return true
-    }
-
-
-    /** True if anyone spoke (not just background noise) in the last [ms] milliseconds. */
-    fun heardSpeech(ms: Int): Boolean {
-        val end = written
-        val start = maxOf(0L, end - RATE.toLong() * ms / 1000)
-        var p = start
-        while (p + RATE / 10 <= end) {
-            var sum = 0f
-            for (i in 0 until RATE / 10) { val v = ring[((p + i) % ring.size).toInt()]; sum += v * v }
-            if (sqrt(sum / (RATE / 10)) > SPEECH_RMS) return true
-            p += RATE / 10
-        }
-        return false
-    }
-
-    /** A new pipe for the recogniser (16 kHz mono PCM16); the previous one is closed. */
-    fun openPipe(): ParcelFileDescriptor {
-        val (read, write) = ParcelFileDescriptor.createPipe()
-        closeQuietly(next)
-        next = ParcelFileDescriptor.AutoCloseOutputStream(write)
-        return read
     }
 
     fun stop() {
@@ -128,27 +78,43 @@ class MicFeed(
         return FloatArray((to - start).toInt()) { ring[((start + it) % ring.size).toInt()] }
     }
 
-    private fun write(o: OutputStream, b: ByteArray) = try { o.write(b); true } catch (e: IOException) { false }
-    private fun closeQuietly(o: OutputStream?) = try { o?.close() } catch (e: IOException) { }
-
     companion object {
         const val RATE = 16000
-        const val SPEECH_RMS = 0.02f
+        private const val FRAME = RATE * 3 / 100 // 30 ms
 
         /** Drops quiet 30 ms frames so pauses between words don't blur a voice fingerprint. */
         fun voiceOnly(samples: FloatArray): FloatArray {
-            val frame = RATE * 3 / 100
-            val frames = (0 until samples.size / frame).map { f ->
-                var sum = 0f
-                for (i in f * frame until (f + 1) * frame) sum += samples[i] * samples[i]
-                sqrt(sum / frame)
-            }
+            val frames = frameRms(samples)
             val loud = (frames.maxOrNull() ?: 0f) * 0.3f
             val threshold = maxOf(loud, 0.005f)
             val kept = frames.indices.filter { frames[it] >= threshold }
-            val out = FloatArray(kept.size * frame)
-            kept.forEachIndexed { k, f -> System.arraycopy(samples, f * frame, out, k * frame, frame) }
+            val out = FloatArray(kept.size * FRAME)
+            kept.forEachIndexed { k, f -> System.arraycopy(samples, f * FRAME, out, k * FRAME, FRAME) }
             return out
+        }
+
+        /**
+         * Loudness of the voice itself in dBFS: the average of the louder half of the 30 ms frames,
+         * so pauses inside a sentence don't make a nearby speaker look far away.
+         */
+        fun voiceDb(samples: FloatArray): Float {
+            val frames = frameRms(samples).sortedDescending()
+            if (frames.isEmpty()) return -100f
+            val top = frames.take(maxOf(1, frames.size / 2))
+            val rms = top.average().toFloat()
+            return if (rms <= 1e-6f) -100f else (20 * log10(rms))
+        }
+
+        private fun frameRms(samples: FloatArray): List<Float> = (0 until samples.size / FRAME).map { f ->
+            var sum = 0f
+            for (i in f * FRAME until (f + 1) * FRAME) sum += samples[i] * samples[i]
+            sqrt(sum / FRAME)
+        }
+
+        fun cosine(a: FloatArray, b: FloatArray): Float {
+            var dot = 0f; var na = 0f; var nb = 0f
+            for (i in a.indices) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
+            return if (na == 0f || nb == 0f) 0f else dot / (sqrt(na) * sqrt(nb))
         }
     }
 }
@@ -190,9 +156,9 @@ class SpeakerId(ctx: Context) {
  * changing that speaker's profile, so one unclear sentence can't blur someone's voice.
  */
 class SpeakerTracker(
-    private val join: Float = 0.55f,
-    private val split: Float = 0.35f,
-    private val maxSpeakers: Int = 8,
+    var join: Float = 0.55f,
+    var split: Float = 0.35f,
+    var maxSpeakers: Int = 8,
 ) {
     private val centroids = mutableListOf<FloatArray>()
     private val counts = mutableListOf<Int>()
